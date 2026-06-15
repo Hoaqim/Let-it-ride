@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>goingonce</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font: 15px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        background: #0d1117; color: #c9d1d9;
+        display: flex; justify-content: center;
+      }
+      main { width: min(680px, 92vw); padding: 28px 0 60px; }
+      h1 { font-size: 22px; letter-spacing: .5px; margin: 0 0 2px; }
+      .sub { color: #8b949e; font-size: 13px; margin-bottom: 22px; }
+      .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 20px; margin-bottom: 16px; }
+      .item { font-size: 17px; color: #e6edf3; margin-bottom: 16px; }
+      .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 20px; }
+      .k { color: #8b949e; font-size: 12px; text-transform: uppercase; letter-spacing: .6px; }
+      .v { font-size: 22px; color: #e6edf3; }
+      .lead { color: #d29922; }
+      .clock { font-size: 44px; font-variant-numeric: tabular-nums; }
+      .clock.low { color: #f85149; }
+      button {
+        width: 100%; margin-top: 18px; padding: 16px; font: inherit; font-size: 17px; font-weight: 600;
+        color: #0d1117; background: #2ea043; border: 0; border-radius: 8px; cursor: pointer;
+      }
+      button:hover { background: #3fb950; }
+      button:disabled { background: #30363d; color: #8b949e; cursor: not-allowed; }
+      .me { color: #8b949e; font-size: 12px; margin-top: 10px; }
+      .log { height: 220px; overflow-y: auto; font-size: 12px; }
+      .log div { padding: 2px 0; border-bottom: 1px solid #21262d; color: #8b949e; white-space: pre-wrap; }
+      .log b { color: #58a6ff; }
+      .won { color: #2ea043; } .lost { color: #f85149; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>going&nbsp;once</h1>
+      <div class="sub">all-pay · anti-snipe · every bid is a non-refundable fee</div>
+
+      <div class="card">
+        <div class="item" id="item">connecting…</div>
+        <div class="grid">
+          <div><div class="k">price</div><div class="v" id="price">—</div></div>
+          <div><div class="k">leader</div><div class="v lead" id="leader">—</div></div>
+          <div><div class="k">bid fee</div><div class="v" id="fee">—</div></div>
+          <div><div class="k">your tab</div><div class="v" id="tab">$0.00</div></div>
+        </div>
+        <div style="margin-top:18px"><div class="k">time left</div><div class="clock" id="clock">—</div></div>
+        <button id="bid" disabled>BID</button>
+        <div class="me" id="me"></div>
+      </div>
+
+      <div class="card">
+        <div class="k" style="margin-bottom:8px">event stream</div>
+        <div class="log" id="log"></div>
+      </div>
+    </main>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const fmt = (c) => '$' + (c / 100).toFixed(2);
+      const log = (html, cls) => {
+        const d = document.createElement('div');
+        if (cls) d.className = cls;
+        d.innerHTML = html;
+        $('log').prepend(d);
+      };
+
+      let me = null, auctionId = null, endsAt = 0, status = 'open';
+
+      const ws = new WebSocket('ws://' + location.host);
+      ws.onopen = () => { ws.send(JSON.stringify({ type: 'hello' })); log('connected'); };
+      ws.onclose = () => { log('disconnected'); $('bid').disabled = true; };
+
+      ws.onmessage = (e) => {
+        const m = JSON.parse(e.data);
+        switch (m.type) {
+          case 'welcome':
+            me = m.userId;
+            $('me').textContent = 'you are ' + me;
+            $('fee').textContent = fmt(m.config.bidFeeCents);
+            if (m.auctions[0]) applyState(m.auctions[0]);
+            break;
+          case 'state': applyState(m.auction); break;
+          case 'tick': endsAt = Date.now() + m.msRemaining; break;
+          case 'clock_reset':
+            endsAt = m.endsAt;
+            log('⏱ <b>clock reset</b> — anti-snipe kept it alive');
+            break;
+          case 'bid_accepted':
+            if (!m.duplicate) $('tab').textContent = fmt(m.owedCents);
+            break;
+          case 'bid_rejected': log('bid rejected: ' + m.reason); break;
+          case 'settled': {
+            status = 'settled';
+            const wonByMe = m.winner === me;
+            log('🔨 <b>SOLD</b> — winner ' + (m.winner || 'nobody') + ' · final ' + fmt(m.finalPriceCents),
+              wonByMe ? 'won' : 'lost');
+            const mine = (m.bills || []).find((b) => b.userId === me);
+            if (mine) {
+              log('your bill: ' + fmt(mine.totalCents) + (mine.winsItem
+                ? ' (' + fmt(mine.feesCents) + ' fees + ' + fmt(mine.priceCents) + ' item)'
+                : ' (fees only, no item)'), wonByMe ? 'won' : 'lost');
+            }
+            $('bid').disabled = true;
+            $('bid').textContent = 'AUCTION CLOSED';
+            break;
+          }
+          case 'error': log('error: ' + m.message); break;
+        }
+      };
+
+      function applyState(a) {
+        auctionId = a.id;
+        status = a.status;
+        endsAt = Date.now() + a.msRemaining;
+        $('item').textContent = a.item;
+        $('price').textContent = fmt(a.priceCents);
+        $('leader').textContent = a.leader ? (a.leader === me ? 'you' : a.leader) : '—';
+        if (status === 'open') $('bid').disabled = false;
+      }
+
+      $('bid').onclick = () => ws.send(JSON.stringify({ type: 'bid', auctionId, bidId: crypto.randomUUID() }));
+
+      // local countdown, smoothed between server ticks
+      setInterval(() => {
+        if (status !== 'open') return;
+        const ms = Math.max(0, endsAt - Date.now());
+        const el = $('clock');
+        el.textContent = (ms / 1000).toFixed(1) + 's';
+        el.classList.toggle('low', ms <= 5000);
+      }, 100);
+    </script>
+  </body>
+</html>
