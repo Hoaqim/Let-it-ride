@@ -51,3 +51,54 @@ output "bids_queue_url" {
   description = "FIFO queue the app produces bids to and consumes from."
   value       = aws_sqs_queue.bids.url
 }
+
+data "aws_caller_identity" "current" {}
+
+resource "aws_sns_topic" "fanout" {
+  name = "${var.project}-fanout"
+
+  tags = {
+    Name = "${var.project}-fanout"
+  }
+}
+
+data "aws_iam_policy_document" "task_fanout" {
+  statement {
+    sid       = "PublishFanout"
+    effect    = "Allow"
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.fanout.arn]
+  }
+
+  statement {
+    sid       = "SubscribeFanout"
+    effect    = "Allow"
+    actions   = ["sns:Subscribe", "sns:Unsubscribe"]
+    resources = [aws_sns_topic.fanout.arn]
+  }
+
+  statement {
+    sid    = "EphemeralFanoutQueues"
+    effect = "Allow"
+    actions = [
+      "sqs:CreateQueue",
+      "sqs:DeleteQueue",
+      "sqs:GetQueueAttributes",
+      "sqs:SetQueueAttributes",
+      "sqs:ReceiveMessage",
+      "sqs:DeleteMessage",
+    ]
+    resources = ["arn:aws:sqs:${var.region}:${data.aws_caller_identity.current.account_id}:${var.project}-fanout-*"]
+  }
+}
+
+resource "aws_iam_role_policy" "task_fanout" {
+  name   = "${var.project}-task-fanout"
+  role   = aws_iam_role.task.id
+  policy = data.aws_iam_policy_document.task_fanout.json
+}
+
+output "fanout_topic_arn" {
+  description = "SNS topic the processor publishes state changes to."
+  value       = aws_sns_topic.fanout.arn
+}
