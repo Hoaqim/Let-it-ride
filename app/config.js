@@ -25,4 +25,8 @@ module.exports = {
 
   region: process.env.AWS_REGION || 'eu-central-1',
   bidQueueUrl: process.env.BID_QUEUE_URL || '',
+
+  role: process.env.ROLE || 'all',
+  fanoutTopicArn: process.env.FANOUT_TOPIC_ARN || '',
+  fanoutQueuePrefix: process.env.FANOUT_QUEUE_PREFIX || 'letitride-fanout',
 };

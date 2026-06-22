@@ -9,14 +9,22 @@ const { WebSocketServer } = require('ws');
 const config = require('./config');
 const model = require('./auction');
 const queue = require('./queue');
+const fanout = require('./fanout');
+
+const role = config.role; // 'all' | 'processor' | 'gateway'
+const isProcessor = role === 'processor';
+const isGateway = role === 'gateway';
+const ownsState = role === 'all' || isProcessor;
+const runsConsumer = queue.enabled && ownsState;
 
 function log(evt, fields = {}) {
-  process.stdout.write(JSON.stringify({ ts: new Date().toISOString(), evt, ...fields }) + '\n');
+  process.stdout.write(JSON.stringify({ ts: new Date().toISOString(), evt, role, ...fields }) + '\n');
 }
 
-const auctions = new Map(); 
-const clients = new Map(); 
-const timers = new Map(); 
+const auctions = new Map(); // authoritative state (all, processor)
+const clients = new Map(); // WS connections (all, gateway)
+const timers = new Map();
+const latestState = new Map(); // gateway cache of snapshots from fan-out
 const startedAt = Date.now();
 
 function send(ws, msg) {
@@ -37,8 +45,37 @@ function broadcast(auctionId, msg) {
   }
 }
 
-function broadcastState(auction) {
-  broadcast(auction.id, { type: 'state', auction: model.snapshot(auction, Date.now()) });
+// State owners either deliver locally (all) or fan out to every gateway (processor).
+function publishAuction(auctionId, msg) {
+  if (isProcessor) {
+    fanout.publish({ scope: 'auction', auctionId, msg }).catch((e) => log('publish_error', { error: String(e) }));
+    return;
+  }
+  broadcast(auctionId, msg);
+}
+
+function publishUser(userId, msg) {
+  if (isProcessor) {
+    fanout.publish({ scope: 'user', userId, msg }).catch((e) => log('publish_error', { error: String(e) }));
+    return;
+  }
+  sendToUser(userId, msg);
+}
+
+function publishState(auction) {
+  publishAuction(auction.id, { type: 'state', auction: model.snapshot(auction, Date.now()) });
+}
+
+// New connections read live state (all) or the fan-out cache (gateway).
+function getStates() {
+  if (isGateway) return [...latestState.values()];
+  return [...auctions.values()].map((a) => model.snapshot(a, Date.now()));
+}
+
+function getState(auctionId) {
+  if (isGateway) return latestState.get(auctionId) || null;
+  const a = auctions.get(auctionId);
+  return a ? model.snapshot(a, Date.now()) : null;
 }
 
 function scheduleSettlement(auction) {
@@ -64,39 +101,17 @@ function settleAuction(auction) {
     bidCount: auction.bidCount,
     clockResets: auction.clockResets,
   });
-  broadcast(auction.id, {
+  publishAuction(auction.id, {
     type: 'settled',
     auctionId: auction.id,
     winner: result.winner,
     finalPriceCents: result.finalPriceCents,
     bills: result.bills,
   });
-  broadcastState(auction);
+  publishState(auction);
 }
 
-function handleHello(ws, msg) {
-  const c = clients.get(ws);
-  c.userId = (msg.userId && String(msg.userId).slice(0, 40)) || 'u_' + crypto.randomBytes(4).toString('hex');
-  c.name = msg.name ? String(msg.name).slice(0, 40) : c.userId;
-  const first = auctions.values().next().value;
-  c.auctionId = first ? first.id : null;
-  log('hello', { userId: c.userId });
-  send(ws, {
-    type: 'welcome',
-    userId: c.userId,
-    config: { bidFeeCents: config.bidFeeCents, priceIncrementCents: config.priceIncrementCents },
-    auctions: [...auctions.values()].map((a) => model.snapshot(a, Date.now())),
-  });
-}
-
-function handleWatch(ws, msg) {
-  const c = clients.get(ws);
-  const auction = auctions.get(msg.auctionId);
-  if (!auction) return send(ws, { type: 'error', message: 'no such auction' });
-  c.auctionId = auction.id;
-  send(ws, { type: 'state', auction: model.snapshot(auction, Date.now()) });
-}
-
+// Authoritative bid path (all + processor). The future house bot will call this too.
 function applyBid({ auctionId, userId, bidId, now }) {
   const auction = auctions.get(auctionId);
   if (!auction) return;
@@ -106,10 +121,10 @@ function applyBid({ auctionId, userId, bidId, now }) {
 
   if (!result.ok) {
     log('bid_rejected', { auctionId, userId, reason: result.reason });
-    return sendToUser(userId, { type: 'bid_rejected', auctionId, reason: result.reason });
+    return publishUser(userId, { type: 'bid_rejected', auctionId, reason: result.reason });
   }
   if (result.duplicate) {
-    return sendToUser(userId, { type: 'bid_accepted', auctionId, bidId, duplicate: true, owedCents: result.owedCents });
+    return publishUser(userId, { type: 'bid_accepted', auctionId, bidId, duplicate: true, owedCents: result.owedCents });
   }
 
   log('bid', {
@@ -124,10 +139,33 @@ function applyBid({ auctionId, userId, bidId, now }) {
 
   if (result.clockReset) {
     scheduleSettlement(auction);
-    broadcast(auction.id, { type: 'clock_reset', auctionId, endsAt: auction.endsAt });
+    publishAuction(auction.id, { type: 'clock_reset', auctionId, endsAt: auction.endsAt });
   }
-  sendToUser(userId, { type: 'bid_accepted', auctionId, bidId: bidId || null, owedCents: result.owedCents });
-  broadcastState(auction);
+  publishUser(userId, { type: 'bid_accepted', auctionId, bidId: bidId || null, owedCents: result.owedCents });
+  publishState(auction);
+}
+
+function handleHello(ws, msg) {
+  const c = clients.get(ws);
+  c.userId = (msg.userId && String(msg.userId).slice(0, 40)) || 'u_' + crypto.randomBytes(4).toString('hex');
+  c.name = msg.name ? String(msg.name).slice(0, 40) : c.userId;
+  const states = getStates();
+  c.auctionId = states[0] ? states[0].id : null;
+  log('hello', { userId: c.userId });
+  send(ws, {
+    type: 'welcome',
+    userId: c.userId,
+    config: { bidFeeCents: config.bidFeeCents, priceIncrementCents: config.priceIncrementCents },
+    auctions: states,
+  });
+}
+
+function handleWatch(ws, msg) {
+  const c = clients.get(ws);
+  const state = getState(msg.auctionId);
+  if (!state) return send(ws, { type: 'error', message: 'no such auction' });
+  c.auctionId = state.id;
+  send(ws, { type: 'state', auction: state });
 }
 
 function handleBid(ws, msg) {
@@ -135,7 +173,10 @@ function handleBid(ws, msg) {
   if (!c.userId) return send(ws, { type: 'error', message: 'send hello first' });
 
   const auctionId = msg.auctionId || c.auctionId;
-  if (!auctions.has(auctionId)) return send(ws, { type: 'error', message: 'no such auction' });
+  if (!auctionId) return send(ws, { type: 'error', message: 'no such auction' });
+  if (!queue.enabled && !auctions.has(auctionId)) {
+    return send(ws, { type: 'error', message: 'no such auction' });
+  }
 
   if (queue.enabled) {
     return queue.sendBid({ auctionId, userId: c.userId, bidId: msg.bidId }).catch((err) => {
@@ -147,6 +188,15 @@ function handleBid(ws, msg) {
 }
 
 const HANDLERS = { hello: handleHello, watch: handleWatch, bid: handleBid };
+
+// Gateway: deliver each fan-out envelope to local connections, keep the cache warm.
+function onFanout(env) {
+  if (env.scope === 'user') return sendToUser(env.userId, env.msg);
+  if (env.scope === 'auction') {
+    if (env.msg.type === 'state') latestState.set(env.auctionId, env.msg.auction);
+    broadcast(env.auctionId, env.msg);
+  }
+}
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
@@ -168,9 +218,10 @@ const server = http.createServer((req, res) => {
     return res.end(
       JSON.stringify({
         status: 'ok',
+        role,
         uptimeSec: Math.round((Date.now() - startedAt) / 1000),
         connections: clients.size,
-        auctions: auctions.size,
+        auctions: ownsState ? auctions.size : latestState.size,
       }),
     );
   }
@@ -203,18 +254,19 @@ wss.on('connection', (ws) => {
     clients.delete(ws);
     log('disconnect', { connections: clients.size });
   });
-  ws.on('error', () => {
-    /* client vanished mid-write; the close handler cleans up */
-  });
+  ws.on('error', () => {});
 });
 
-setInterval(() => {
-  const now = Date.now();
-  for (const auction of auctions.values()) {
-    if (auction.status !== 'open') continue;
-    broadcast(auction.id, { type: 'tick', auctionId: auction.id, msRemaining: model.msRemaining(auction, now) });
-  }
-}, config.tickMs).unref();
+// State owners publish a fresh snapshot each tick (keeps gateway caches + clocks warm).
+if (ownsState) {
+  setInterval(() => {
+    const now = Date.now();
+    for (const auction of auctions.values()) {
+      if (auction.status !== 'open') continue;
+      publishState(auction);
+    }
+  }, config.tickMs).unref();
+}
 
 function openAuction(item) {
   const a = model.createAuction({ item, now: Date.now() });
@@ -224,19 +276,37 @@ function openAuction(item) {
   return a;
 }
 
-openAuction(config.seedItem);
+if (ownsState) openAuction(config.seedItem);
 
-if (queue.enabled) {
+if (runsConsumer) {
   log('consumer_start', { queue: 'bids' });
   queue.startConsumer((bid) => applyBid({ ...bid, now: Date.now() }));
 }
 
+let fanoutCleanup = null;
+if (isGateway) {
+  fanout
+    .subscribe(onFanout)
+    .then((cleanup) => {
+      fanoutCleanup = cleanup;
+      log('fanout_subscribed', {});
+    })
+    .catch((e) => log('subscribe_error', { error: String(e) }));
+}
+
+async function shutdown() {
+  try {
+    if (fanoutCleanup) await fanoutCleanup();
+  } finally {
+    process.exit(0);
+  }
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+
 server.listen(config.port, () => {
   log('listening', { port: config.port, pid: process.pid });
-  process.stderr.write(
-    `\n  goingonce up → http://localhost:${config.port}  (health: /health)\n` +
-      `  open that URL in two browser tabs and bid against yourself.\n\n`,
-  );
+  process.stderr.write(`\n  goingonce [${role}] up → http://localhost:${config.port}  (health: /health)\n\n`);
 });
 
-module.exports = { server, auctions, clients }; 
+module.exports = { server, auctions, clients };
