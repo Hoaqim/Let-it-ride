@@ -9,3 +9,9 @@ variable "project" {
   type        = string
   default     = "letitride"
 }
+
+variable "container_port" {
+  description = "Port the app listens on inside the container."
+  type        = number
+  default     = 8080
+}
