@@ -15,3 +15,8 @@ variable "container_port" {
   type        = number
   default     = 8080
 }
+
+variable "image_tag" {
+  description = "Immutable image tag to deploy (git commit sha). No default."
+  type        = string
+}
