@@ -8,6 +8,7 @@ const { WebSocketServer } = require('ws');
 
 const config = require('./config');
 const model = require('./auction');
+const queue = require('./queue');
 
 function log(evt, fields = {}) {
   process.stdout.write(JSON.stringify({ ts: new Date().toISOString(), evt, ...fields }) + '\n');
@@ -20,6 +21,13 @@ const startedAt = Date.now();
 
 function send(ws, msg) {
   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
+}
+
+function sendToUser(userId, msg) {
+  const data = JSON.stringify(msg);
+  for (const [ws, c] of clients) {
+    if (c.userId === userId && ws.readyState === ws.OPEN) ws.send(data);
+  }
 }
 
 function broadcast(auctionId, msg) {
@@ -89,29 +97,25 @@ function handleWatch(ws, msg) {
   send(ws, { type: 'state', auction: model.snapshot(auction, Date.now()) });
 }
 
-function handleBid(ws, msg) {
-  const c = clients.get(ws);
-  if (!c.userId) return send(ws, { type: 'error', message: 'send hello first' });
+function applyBid({ auctionId, userId, bidId, now }) {
+  const auction = auctions.get(auctionId);
+  if (!auction) return;
 
-  const auction = auctions.get(msg.auctionId || c.auctionId);
-  if (!auction) return send(ws, { type: 'error', message: 'no such auction' });
-
-  const now = Date.now();
   const msToDeadline = model.msRemaining(auction, now);
-  const result = model.placeBid(auction, { userId: c.userId, bidId: msg.bidId, now });
+  const result = model.placeBid(auction, { userId, bidId, now });
 
   if (!result.ok) {
-    log('bid_rejected', { auctionId: auction.id, userId: c.userId, reason: result.reason });
-    return send(ws, { type: 'bid_rejected', auctionId: auction.id, reason: result.reason });
+    log('bid_rejected', { auctionId, userId, reason: result.reason });
+    return sendToUser(userId, { type: 'bid_rejected', auctionId, reason: result.reason });
   }
   if (result.duplicate) {
-    return send(ws, { type: 'bid_accepted', auctionId: auction.id, bidId: msg.bidId, duplicate: true, owedCents: result.owedCents });
+    return sendToUser(userId, { type: 'bid_accepted', auctionId, bidId, duplicate: true, owedCents: result.owedCents });
   }
 
   log('bid', {
-    auctionId: auction.id,
-    userId: c.userId,
-    bidId: msg.bidId || null,
+    auctionId,
+    userId,
+    bidId: bidId || null,
     priceCents: auction.priceCents,
     feeCents: result.feeCents,
     msToDeadline,
@@ -120,10 +124,26 @@ function handleBid(ws, msg) {
 
   if (result.clockReset) {
     scheduleSettlement(auction);
-    broadcast(auction.id, { type: 'clock_reset', auctionId: auction.id, endsAt: auction.endsAt });
+    broadcast(auction.id, { type: 'clock_reset', auctionId, endsAt: auction.endsAt });
   }
-  send(ws, { type: 'bid_accepted', auctionId: auction.id, bidId: msg.bidId || null, owedCents: result.owedCents });
+  sendToUser(userId, { type: 'bid_accepted', auctionId, bidId: bidId || null, owedCents: result.owedCents });
   broadcastState(auction);
+}
+
+function handleBid(ws, msg) {
+  const c = clients.get(ws);
+  if (!c.userId) return send(ws, { type: 'error', message: 'send hello first' });
+
+  const auctionId = msg.auctionId || c.auctionId;
+  if (!auctions.has(auctionId)) return send(ws, { type: 'error', message: 'no such auction' });
+
+  if (queue.enabled) {
+    return queue.sendBid({ auctionId, userId: c.userId, bidId: msg.bidId }).catch((err) => {
+      log('bid_enqueue_error', { auctionId, userId: c.userId, error: String(err) });
+      send(ws, { type: 'error', message: 'bid not accepted, please retry' });
+    });
+  }
+  applyBid({ auctionId, userId: c.userId, bidId: msg.bidId, now: Date.now() });
 }
 
 const HANDLERS = { hello: handleHello, watch: handleWatch, bid: handleBid };
@@ -205,6 +225,11 @@ function openAuction(item) {
 }
 
 openAuction(config.seedItem);
+
+if (queue.enabled) {
+  log('consumer_start', { queue: 'bids' });
+  queue.startConsumer((bid) => applyBid({ ...bid, now: Date.now() }));
+}
 
 server.listen(config.port, () => {
   log('listening', { port: config.port, pid: process.pid });

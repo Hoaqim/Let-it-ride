@@ -22,4 +22,7 @@ module.exports = {
   tickMs: int('TICK_MS', 1000), 
 
   seedItem: process.env.SEED_ITEM || 'A genuine 1g gold coin',
+
+  region: process.env.AWS_REGION || 'eu-central-1',
+  bidQueueUrl: process.env.BID_QUEUE_URL || '',
 };
