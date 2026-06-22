@@ -63,6 +63,14 @@ resource "aws_ecs_task_definition" "app" {
         {
           name  = "PORT"
           value = tostring(var.container_port)
+        },
+        {
+          name  = "AWS_REGION"
+          value = var.region
+        },
+        {
+          name  = "BID_QUEUE_URL"
+          value = aws_sqs_queue.bids.url
         }
       ]
 
