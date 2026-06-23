@@ -10,6 +10,7 @@ const config = require('./config');
 const model = require('./auction');
 const queue = require('./queue');
 const fanout = require('./fanout');
+const housebot = require('./housebot');
 
 const role = config.role; // 'all' | 'processor' | 'gateway'
 const isProcessor = role === 'processor';
@@ -24,6 +25,7 @@ function log(evt, fields = {}) {
 const auctions = new Map(); // authoritative state (all, processor)
 const clients = new Map(); // WS connections (all, gateway)
 const timers = new Map();
+const botTimers = new Map();
 const latestState = new Map(); // gateway cache of snapshots from fan-out
 const startedAt = Date.now();
 
@@ -83,6 +85,31 @@ function scheduleSettlement(auction) {
   if (prev) clearTimeout(prev);
   const delay = Math.max(0, auction.endsAt - Date.now());
   timers.set(auction.id, setTimeout(() => settleAuction(auction), delay));
+  scheduleBotNudge(auction);
+}
+
+function scheduleBotNudge(auction) {
+  if (!config.houseBot || !ownsState) return;
+  const prev = botTimers.get(auction.id);
+  if (prev) clearTimeout(prev);
+  const delay = Math.max(0, auction.endsAt - config.houseBotLeadMs - Date.now());
+  botTimers.set(auction.id, setTimeout(() => houseNudge(auction), delay));
+}
+
+function houseNudge(auction) {
+  if (auction.status !== 'open') return;
+  if (!housebot.shouldBid({ leader: auction.leader, houseUserId: config.houseUserId, chance: config.houseBidChance })) {
+    return;
+  }
+  const msRemaining = model.msRemaining(auction, Date.now());
+  log('house_nudge', { auctionId: auction.id, msRemaining });
+  if (config.houseBotFunction) {
+    housebot
+      .invokeBot(config.houseBotFunction, config.region, { auctionId: auction.id, leader: auction.leader, msRemaining })
+      .catch((e) => log('house_invoke_error', { error: String(e) }));
+    return;
+  }
+  applyBid({ auctionId: auction.id, userId: config.houseUserId, bidId: crypto.randomUUID(), now: Date.now() });
 }
 
 function settleAuction(auction) {
@@ -93,6 +120,9 @@ function settleAuction(auction) {
   const result = model.settle(auction, { now });
   if (!result.ok) return;
   timers.delete(auction.id);
+  const botTimer = botTimers.get(auction.id);
+  if (botTimer) clearTimeout(botTimer);
+  botTimers.delete(auction.id);
 
   log('settle', {
     auctionId: auction.id,

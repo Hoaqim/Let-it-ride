@@ -29,4 +29,10 @@ module.exports = {
   role: process.env.ROLE || 'all',
   fanoutTopicArn: process.env.FANOUT_TOPIC_ARN || '',
   fanoutQueuePrefix: process.env.FANOUT_QUEUE_PREFIX || 'letitride-fanout',
+
+  houseBot: (process.env.HOUSE_BOT || 'off') === 'on',
+  houseUserId: process.env.HOUSE_USER_ID || 'house',
+  houseBidChance: Number(process.env.HOUSE_BID_CHANCE || '0.7'),
+  houseBotLeadMs: int('HOUSE_BOT_LEAD_MS', 2000),
+  houseBotFunction: process.env.HOUSE_BOT_FUNCTION || '',
 };
