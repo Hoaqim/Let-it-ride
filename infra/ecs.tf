@@ -126,6 +126,10 @@ resource "aws_ecs_service" "gateway" {
 
   health_check_grace_period_seconds = 60
 
+  lifecycle {
+    ignore_changes = [task_definition]
+  }
+
   depends_on = [aws_lb_listener.http]
 }
 
@@ -145,5 +149,9 @@ resource "aws_ecs_service" "processor" {
   deployment_circuit_breaker {
     enable   = true
     rollback = true
+  }
+
+  lifecycle {
+    ignore_changes = [task_definition]
   }
 }

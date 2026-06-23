@@ -32,3 +32,9 @@ variable "house_bot" {
   type        = string
   default     = "off"
 }
+
+variable "github_repo" {
+  description = "GitHub repo (owner/name) allowed to assume the deploy role via OIDC."
+  type        = string
+  default     = "Hoaqim/Let-it-ride"
+}
