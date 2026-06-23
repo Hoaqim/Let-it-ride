@@ -33,6 +33,6 @@ module.exports = {
   houseBot: (process.env.HOUSE_BOT || 'off') === 'on',
   houseUserId: process.env.HOUSE_USER_ID || 'house',
   houseBidChance: Number(process.env.HOUSE_BID_CHANCE || '0.7'),
-  houseBotLeadMs: int('HOUSE_BOT_LEAD_MS', 2000),
+  houseBotLeadMs: int('HOUSE_BOT_LEAD_MS', 5000),
   houseBotFunction: process.env.HOUSE_BOT_FUNCTION || '',
 };

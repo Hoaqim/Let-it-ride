@@ -70,8 +70,9 @@ function publishState(auction) {
 
 // New connections read live state (all) or the fan-out cache (gateway).
 function getStates() {
-  if (isGateway) return [...latestState.values()];
-  return [...auctions.values()].map((a) => model.snapshot(a, Date.now()));
+  const all = isGateway ? [...latestState.values()] : [...auctions.values()].map((a) => model.snapshot(a, Date.now()));
+  const open = all.filter((a) => a.status === 'open');
+  return open.length ? open : all;
 }
 
 function getState(auctionId) {
@@ -139,6 +140,8 @@ function settleAuction(auction) {
     bills: result.bills,
   });
   publishState(auction);
+
+  if (ownsState) openAuction(config.seedItem);
 }
 
 // Authoritative bid path (all + processor). The future house bot will call this too.
