@@ -26,3 +26,9 @@ variable "gateway_count" {
   type        = number
   default     = 2
 }
+
+variable "house_bot" {
+  description = "Enable the house bot on the processor: \"on\" rigs the auction, \"off\" is the honest control."
+  type        = string
+  default     = "off"
+}

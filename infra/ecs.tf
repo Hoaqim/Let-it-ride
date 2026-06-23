@@ -93,6 +93,8 @@ resource "aws_ecs_task_definition" "processor" {
     merge(local.container_base, {
       environment = concat(local.base_env, [
         { name = "ROLE", value = "processor" },
+        { name = "HOUSE_BOT", value = var.house_bot },
+        { name = "HOUSE_BOT_FUNCTION", value = aws_lambda_alias.live.arn },
       ])
     })
   ])
