@@ -38,3 +38,9 @@ variable "github_repo" {
   type        = string
   default     = "Hoaqim/Let-it-ride"
 }
+
+variable "create_oidc_provider" {
+  description = "Create the GitHub OIDC provider. false = reuse the one already in the account (one provider per URL per account)."
+  type        = bool
+  default     = false
+}
