@@ -20,3 +20,9 @@ variable "image_tag" {
   description = "Immutable image tag to deploy (git commit sha). No default."
   type        = string
 }
+
+variable "gateway_count" {
+  description = "Number of gateway tasks (WebSocket front-ends behind the ALB)."
+  type        = number
+  default     = 2
+}
